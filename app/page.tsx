@@ -5,19 +5,17 @@ import { supabase, supabaseReady } from '@/lib/supabase';
 type Session = { id: string; session_date: string; start_time: string; end_time: string; location: string; capacity: number; price: number; status: string };
 type Booking = { id: string; booking_code: string; session_id: string; name: string; whatsapp: string; status: string; amount: number; payment_method: string | null; proof_path: string | null; hold_expires_at: string; created_at: string };
 type Setting = {
-  bank_name: string;
-  bank_account: string;
-  bank_holder: string;
-  gopay_number: string;
-  gopay_holder: string;
+  qris_image_url: string | null;
+  instagram_url: string;
+  whatsapp_group_url: string;
   whatsapp_number: string;
-};;
+};
 const rupiah = (n: number) => 'Rp' + Number(n || 0).toLocaleString('id-ID');
 const dateText = (d: string) => new Date(d + 'T12:00:00').toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'short' });
 export default function Home() {
   const [session, setSession] = useState<Session | null>(null), [bookings, setBookings] = useState<Booking[]>([]), [settings, setSettings] = useState<Setting | null>(null);
-  const [name, setName] = useState(''), [wa, setWa] = useState(''), [checkout, setCheckout] = useState<Booking | null>(null);
-  const [method, setMethod] = useState(''), [sender, setSender] = useState(''), [proof, setProof] = useState<File | null>(null);
+  const [name, setName] = useState(''), [wa, setWa] = useState(''), [checkout, setCheckout] = useState<Booking | null>(null), [savedCheckout, setSavedCheckout] = useState<Booking | null>(null), [clockNow, setClockNow] = useState(Date.now());
+  const [sender, setSender] = useState(''), [proof, setProof] = useState<File | null>(null);
   const [owner, setOwner] = useState(false), [email, setEmail] = useState(''), [password, setPassword] = useState('');
   const [pending, setPending] = useState<Booking[]>([]), [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
   const [ownerSessions, setOwnerSessions] = useState<Session[]>([]);
@@ -40,6 +38,7 @@ const [editPrice, setEditPrice] = useState('15000');
 const [ownerName, setOwnerName] = useState('');
 const [ownerAmount, setOwnerAmount] = useState('15000');
 const [addingOwnerBooking, setAddingOwnerBooking] = useState(false);
+const [syncingTracker, setSyncingTracker] = useState(false);
 
   const notify = (s: string) => setMessage(s);
   async function refresh() {
@@ -106,7 +105,7 @@ if (allSessionsError) {
     // Ambil pengaturan pembayaran
     const { data: st, error: settingsError } = await supabase
       .from('settings')
-      .select('bank_name,bank_account,bank_holder,gopay_number,gopay_holder,whatsapp_number')
+      .select('qris_image_url,instagram_url,whatsapp_group_url,whatsapp_number')
       .limit(1)
       .maybeSingle();
 
@@ -220,9 +219,22 @@ if (allSessionsError) {
   }
 
   useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem('badmintong_checkout');
+      if (saved) {
+        const parsed = JSON.parse(saved) as Booking;
+        if (parsed?.id && parsed?.hold_expires_at && new Date(parsed.hold_expires_at).getTime() > Date.now()) {
+          setCheckout(parsed);
+          setSavedCheckout(parsed);
+        } else {
+          sessionStorage.removeItem('badmintong_checkout');
+        }
+      }
+    } catch { sessionStorage.removeItem('badmintong_checkout'); }
     refresh();
     const t = setInterval(() => { refresh(); }, 12000);
-    return () => clearInterval(t);
+    const clock = setInterval(() => setClockNow(Date.now()), 1000);
+    return () => { clearInterval(t); clearInterval(clock); };
   }, []);
 
   useEffect(() => {
@@ -274,36 +286,56 @@ if (allSessionsError) {
   async function createBooking() {
     if (!supabase) return notify('Supabase belum disambungkan. Isi .env.local dahulu.');
     if (!name.trim() || !wa.trim()) return notify('Isi nama dan WhatsApp.');
+    if (!session) return notify('Belum ada sesi yang tersedia.');
     setBusy(true);
-    const { data, error } = await supabase.rpc('create_booking_hold', { p_name: name.trim(), p_whatsapp: wa.trim() });
+    const { data, error } = await supabase.rpc('create_booking_hold', { p_name: name.trim(), p_whatsapp: wa.trim(), p_session_id: session.id });
     setBusy(false);
     if (error) return notify(error.message);
-    const b = data as Booking; setCheckout(b); notify('Slot berhasil di-hold selama 10 menit.');
+    const b = data as Booking;
+    setCheckout(b); setSavedCheckout(b);
+    sessionStorage.setItem('badmintong_checkout', JSON.stringify(b));
+    notify(b.hold_expires_at && new Date(b.hold_expires_at).getTime() - Date.now() > 4 * 60 * 1000 ? 'Booking aktif sebelumnya ditemukan. Timer dan kode booking dilanjutkan.' : 'Slot berhasil diamankan selama 5 menit.');
   }
   async function sendProof() {
     if (!supabase || !checkout) return;
-    if (!method || !sender.trim() || !proof) return notify('Lengkapi metode, nama pengirim, dan bukti pembayaran.');
+    if (!sender.trim() || !proof) return notify('Isi nama pengirim dan unggah bukti pembayaran QRIS.');
     if (proof.size > 5 * 1024 * 1024) return notify('Ukuran bukti maksimal 5 MB.');
     setBusy(true);
     const ext = (proof.name.split('.').pop() || 'jpg').toLowerCase(), path = `${checkout.id}/${crypto.randomUUID()}.${ext}`;
     const { error: upErr } = await supabase.storage.from('payment-proofs').upload(path, proof, { upsert: false, contentType: proof.type });
     if (upErr) { setBusy(false); return notify(upErr.message) }
-    const { error } = await supabase.rpc('submit_payment_proof', { p_booking_id: checkout.id, p_method: method, p_sender: sender.trim(), p_proof_path: path });
+    const { error } = await supabase.rpc('submit_payment_proof', { p_booking_id: checkout.id, p_method: 'QRIS', p_sender: sender.trim(), p_proof_path: path });
     setBusy(false);
     if (error) return notify(error.message);
-    setCheckout(null); notify('Bukti pembayaran berhasil dikirim. Menunggu verifikasi Owner.'); refresh();
+    setCheckout(null); setSavedCheckout(null); sessionStorage.removeItem('badmintong_checkout'); notify('Bukti pembayaran berhasil dikirim. Menunggu verifikasi Owner.'); refresh();
   }
   async function ownerLogin() {
     if (!supabase) return notify('Supabase belum tersambung.');
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) return notify(error.message);
-    const { data, error: roleError } = await supabase.rpc('is_owner');
-    if (roleError || !data) {
+
+    const { data: loginData, error: loginError } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password,
+    });
+    if (loginError) return notify('Login gagal: ' + loginError.message);
+    if (!loginData.session) return notify('Sesi login tidak berhasil dibuat. Silakan coba lagi.');
+
+    // Pastikan sesi dan identitas pengguna sudah tersedia sebelum memeriksa role.
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    if (userError || !userData.user) {
+      await supabase.auth.signOut();
+      setOwner(false);
+      setPending([]);
+      return notify('Sesi Owner tidak valid. Silakan login kembali.');
+    }
+
+    const { data: isOwner, error: roleError } = await supabase.rpc('is_owner');
+    if (roleError || isOwner !== true) {
       await supabase.auth.signOut();
       setOwner(false);
       setPending([]);
       return notify('Akun ini bukan Owner atau hak akses Owner belum tersedia.');
     }
+
     setOwner(true);
     notify('Login Owner berhasil.');
     await loadPending();
@@ -311,19 +343,46 @@ if (allSessionsError) {
 
   async function loadPending() {
     if (!supabase) return notify('Supabase belum tersambung.');
-    const { data: role, error: roleError } = await supabase.rpc('is_owner');
-    if (roleError || !role) {
+
+    // Jangan membaca tabel privat jika tidak ada sesi login.
+    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError || !sessionData.session) {
       setPending([]);
+      setOwner(false);
+      return notify('Sesi Owner tidak ditemukan. Silakan login kembali.');
+    }
+
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    if (userError || !userData.user) {
+      setPending([]);
+      setOwner(false);
+      return notify('Autentikasi Owner tidak valid. Silakan login kembali.');
+    }
+
+    const { data: isOwner, error: roleError } = await supabase.rpc('is_owner');
+    if (roleError || isOwner !== true) {
+      setPending([]);
+      setOwner(false);
       return notify('Akses ditolak. Login menggunakan akun Owner.');
     }
+
     const { data, error } = await supabase
       .from('bookings')
       .select('*')
       .eq('status', 'MENUNGGU_VERIFIKASI')
       .order('created_at', { ascending: true });
-    if (error) return notify('Gagal memuat pembayaran: ' + error.message);
+
+    if (error) {
+      console.error('Gagal memuat pembayaran Owner:', {
+        code: error.code,
+        message: error.message,
+        userId: userData.user.id,
+      });
+      return notify('Gagal memuat pembayaran: ' + error.message + ' (' + error.code + ')');
+    }
+
     setPending((data || []) as Booking[]);
-    notify('Daftar pembayaran berhasil diperbarui.');
+    notify('Daftar pembayaran yang perlu diverifikasi berhasil diperbarui. HOLD dikelola otomatis selama 5 menit.');
   }
 
   async function openPayments() {
@@ -339,6 +398,16 @@ if (allSessionsError) {
     const { error } = await supabase.rpc('owner_verify_booking', { p_booking_id: id });
     if (error) return notify('Gagal verifikasi: ' + error.message);
     notify('Booking dikonfirmasi LUNAS.');
+    await loadPending();
+    await refresh();
+  }
+  async function deletePendingBooking(id: string) {
+    if (!supabase || !owner) return notify('Login Owner terlebih dahulu.');
+    const confirmed = window.confirm('Hapus booking pending ini? Slot akan tersedia kembali.');
+    if (!confirmed) return;
+    const { error } = await supabase.rpc('owner_delete_pending_booking', { p_booking_id: id });
+    if (error) return notify('Gagal menghapus booking: ' + error.message);
+    notify('Booking pending berhasil dihapus.');
     await loadPending();
     await refresh();
   }
@@ -381,6 +450,50 @@ async function addOwnerBooking() {
   await loadPending();
 }
 
+
+  async function syncPaymentTracker() {
+    if (!supabase) return notify('Supabase belum tersambung.');
+    if (!owner) return notify('Login Owner terlebih dahulu.');
+    if (syncingTracker) return;
+
+    setSyncingTracker(true);
+
+    try {
+      const { data: sessionData, error: sessionError } =
+        await supabase.auth.getSession();
+
+      if (sessionError || !sessionData.session) {
+        throw new Error('Sesi Owner tidak ditemukan. Silakan login kembali.');
+      }
+
+      const response = await fetch('/api/payment-tracker-sync', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${sessionData.session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+      });
+
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || 'Sinkronisasi spreadsheet gagal.');
+      }
+
+      notify(result.message || 'Spreadsheet BADMINGTONG berhasil diperbarui!');
+    } catch (error) {
+      console.error('Sinkronisasi Payment Tracker:', error);
+      notify(
+        error instanceof Error
+          ? error.message
+          : 'Terjadi kesalahan saat sinkronisasi.'
+      );
+    } finally {
+      setSyncingTracker(false);
+    }
+  }
+
   const sessionBookings = session ? bookings.filter((b) => b.session_id === session.id) : [];
   const occupied = sessionBookings.length;
   const available = session ? Math.max(0, session.capacity - occupied) : 0;
@@ -388,7 +501,21 @@ async function addOwnerBooking() {
   const own = owner;
   if (!supabaseReady) return <main className="page"><header className="top"><div className="brand">BADMINGTONG</div></header><section className="panel setup"><p className="eyebrow">ONLINE SETUP</p><h1>Hubungkan Supabase dulu.</h1><p>Buat project Supabase, jalankan SQL di folder <code>supabase/schema.sql</code>, lalu salin URL dan publishable/anon key ke file <code>.env.local</code>.</p><p>Lihat README untuk panduan tahap demi tahap. Jangan pernah memasukkan service-role key ke browser.</p></section></main>;
   return <main className="page">
-    <header className="top"><div className="brand"><span className="ball">🏸</span> BADMINGTONG</div>
+    <header className="top">
+  <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 0, flexWrap: 'wrap' }}>
+    <a href="#" aria-label="BADMINGTONG beranda" style={{ display: 'inline-flex', alignItems: 'center', gap: 10, textDecoration: 'none', color: 'inherit' }}>
+      <img src="/badmintong-logo.jpeg" alt="Logo BADMINGTONG" style={{ width: 48, height: 48, objectFit: 'contain', borderRadius: 8, background: '#050d12' }} />
+      <strong style={{ fontSize: 19, letterSpacing: '.3px' }}>BADMINGTONG</strong>
+    </a>
+    <nav aria-label="Media sosial BADMINGTONG" style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+      <a href="https://www.instagram.com/badmingtong_/" target="_blank" rel="noreferrer" aria-label="Instagram BADMINGTONG" title="Instagram" style={{ width: 36, height: 36, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: '1px solid #24404a', borderRadius: 10, color: '#E1306C', background: '#10242d' }}>
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5" fill="none" stroke="currentColor" strokeWidth="2"/><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" strokeWidth="2"/><circle cx="17.5" cy="6.5" r="1.2" fill="currentColor"/></svg>
+      </a>
+      <a href="https://chat.whatsapp.com/KmzM5nCLeIy1lU3CLkrN2y" target="_blank" rel="noreferrer" aria-label="Grup WhatsApp BADMINGTONG" title="WhatsApp" style={{ width: 36, height: 36, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: '1px solid #24404a', borderRadius: 10, color: '#25D366', background: '#10242d' }}>
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M20.2 3.8A11.3 11.3 0 0 0 2.4 17.4L1 23l5.8-1.5A11.3 11.3 0 0 0 20.2 3.8ZM12 20.5a9.3 9.3 0 0 1-4.7-1.3l-.3-.2-3.4.9.9-3.3-.2-.3A9.3 9.3 0 1 1 12 20.5Zm5.1-7c-.3-.2-1.7-.8-2-.9s-.5-.2-.7.2-.8.9-.9 1.1-.3.2-.6.1a7.5 7.5 0 0 1-2.2-1.4 8.3 8.3 0 0 1-1.5-1.9c-.2-.3 0-.5.1-.6l.4-.5.3-.5c.1-.2 0-.4 0-.5l-.9-2.1c-.2-.5-.5-.4-.7-.4h-.6c-.2 0-.5.1-.8.4s-1 1-1 2.3 1 2.6 1.2 2.8 2 3.1 4.9 4.3c.7.3 1.2.4 1.6.5.7.2 1.3.1 1.8.1.6-.1 1.7-.7 1.9-1.4s.2-1.2.2-1.4-.2-.3-.5-.4Z"/></svg>
+      </a>
+    </nav>
+  </div>
 <div className="top-actions">
   {own ? (
     <>
@@ -423,25 +550,30 @@ async function addOwnerBooking() {
 </header>
     <div className="hero-grid"><section className="panel hero"><p className="eyebrow">BADMINTON THURSDAY</p><h1>Gas main.<br /><span>Slot terbatas.</span></h1><p>Booking pemain untuk sesi badminton. First come, first served — bayar {rupiah(session?.price || 15000)} untuk mengamankan slot.</p><div className="metrics"><div><b>{occupied}</b><small>Sudah booking</small></div><div><b>{available}</b><small>Sisa slot</small></div><div><b>{rupiah(session?.price || 15000)}</b><small>Per pemain</small></div></div></section>
       <section className="panel next"><p className="eyebrow">NEXT SESSION</p><h2>{session ? dateText(session.session_date) : 'Belum ada sesi'}</h2><p>{session ? `${session.start_time.slice(0, 5)}–${session.end_time.slice(0, 5)} · ${session.location}` : 'Owner belum membuat sesi OPEN.'}</p><div className="bar"><i style={{ width: `${percent}%` }} /></div><div className="progress"><span>{occupied} / {session?.capacity || 0} terisi</span><span>{available} slot tersedia</span></div></section></div>
-    {!own ? <><section className="panel booking"><h2>Booking pemain</h2><div className="fields"><label>Nama<input value={name} onChange={e => setName(e.target.value)} placeholder="Contoh: Lazio" maxLength={80} /></label><label>WhatsApp<input value={wa} onChange={e => setWa(e.target.value)} placeholder="08xxxxxxxxxx" maxLength={25} /></label></div><button className="primary wide" disabled={busy || !session || available < 1} onClick={createBooking}>{busy ? 'MEMPROSES...' : `BOOKING & LANJUT BAYAR — ${rupiah(session?.price || 15000)}`}</button><p className="hint">Slot di-hold 10 menit setelah booking dibuat.</p></section></> : null}
+    {!own ? <><section className="panel booking"><h2>Booking pemain</h2><div className="fields"><label>Nama<input value={name} onChange={e => setName(e.target.value)} placeholder="Contoh: Lazio" maxLength={80} /></label><label>WhatsApp<input value={wa} onChange={e => setWa(e.target.value)} placeholder="08xxxxxxxxxx" maxLength={25} /></label></div><button className="primary wide" disabled={busy || !session || available < 1} onClick={createBooking}>{busy ? 'MEMPROSES...' : `BOOKING & LANJUT BAYAR — ${rupiah(session?.price || 15000)}`}</button><p className="hint">Slot diamankan selama 5 menit. Jika halaman tertutup atau tidak sengaja kembali, checkout akan dipulihkan selama waktu hold masih berlaku.</p>{savedCheckout && !checkout ? <button className="ghost wide" onClick={() => setCheckout(savedCheckout)}>LANJUTKAN PEMBAYARAN · {savedCheckout.booking_code}</button> : null}</section></> : null}
     {own ? (
       <section className="panel booking" id="owner-pending-payments">
-        <h2>Pembayaran menunggu verifikasi</h2>
-        <button className="ghost wide" onClick={loadPending}>MUAT ULANG PEMBAYARAN</button>
+        <h2>Perlu verifikasi pembayaran</h2>
+        <p className="hint">Yang muncul di sini hanya booking yang sudah mengirim bukti QRIS. HOLD yang belum mengirim bukti akan kedaluwarsa otomatis setelah 5 menit dan tidak memerlukan tindakan Owner.</p>
+        <button className="ghost wide" onClick={loadPending}>MUAT ULANG DAFTAR PENDING</button>
         {pending.length > 0 ? pending.map(b => (
           <div className="pending" key={b.id}>
             <div>
               <b>{b.name}</b>
-              <small>{b.booking_code} · {b.whatsapp} · {rupiah(b.amount)}</small>
+              <small>{b.booking_code} · {b.whatsapp || 'Input Owner'} · {rupiah(b.amount)}</small>
+              <small>PENDING · BUKTI PEMBAYARAN SUDAH DIKIRIM</small>
               {b.payment_method ? <small>Metode: {b.payment_method}</small> : null}
               {b.proof_path ? (
                 <button className="ghost" onClick={() => viewProof(b.proof_path!)}>LIHAT BUKTI</button>
-              ) : <small>Bukti belum tersedia</small>}
+              ) : <small>Bukti pembayaran menunggu pemeriksaan Owner</small>}
             </div>
-            <button className="primary" onClick={() => verify(b.id)}>LUNAS</button>
+            <div className="fields">
+              <button className="primary" onClick={() => verify(b.id)}>LUNAS</button>
+              <button className="ghost" onClick={() => deletePendingBooking(b.id)}>HAPUS</button>
+            </div>
           </div>
         )) : (
-          <p className="hint">Belum ada pembayaran yang menunggu verifikasi.</p>
+          <p className="hint">Tidak ada booking yang sedang pending.</p>
         )}
       </section>
     ) : null}
@@ -453,11 +585,11 @@ async function addOwnerBooking() {
       <span>{i + 1}</span>
       <b>{b.name}</b>
       <em>
-        {b.status === 'MENUNGGU_VERIFIKASI'
-  ? 'MENUNGGU VERIFIKASI'
-  : b.status === 'GRATIS' && !owner
-  ? 'LUNAS'
-  : b.status}
+        {b.status === 'HOLD' || b.status === 'MENUNGGU_VERIFIKASI'
+          ? 'PENDING'
+          : b.status === 'GRATIS' && !owner
+          ? 'LUNAS'
+          : b.status}
       </em>
     </div>
   )) : (
@@ -473,6 +605,46 @@ async function addOwnerBooking() {
 {own ? (
   <section className="panel booking">
     <h2>Dashboard Owner</h2>
+
+    <div
+      style={{
+        margin: '16px 0 26px',
+        padding: 18,
+        border: '1px solid #24404a',
+        borderRadius: 14,
+        background: '#10242d',
+      }}
+    >
+      <div style={{ marginBottom: 14 }}>
+        <h3 style={{ margin: '0 0 7px' }}>
+          Google Sheets Payment Tracker
+        </h3>
+        <p className="hint">
+          Sinkronkan data booking dan pembayaran BADMINGTONG ke spreadsheet secara manual.
+        </p>
+      </div>
+
+      <button
+        type="button"
+        className="primary wide"
+        disabled={syncingTracker}
+        onClick={syncPaymentTracker}
+        style={{
+          opacity: syncingTracker ? 0.7 : 1,
+          cursor: syncingTracker ? 'wait' : 'pointer',
+        }}
+      >
+        {syncingTracker
+          ? 'MENYINKRONKAN SPREADSHEET...'
+          : '↻ SINKRONISASI SPREADSHEET'}
+      </button>
+
+      <p className="hint" style={{ marginTop: 10 }}>
+        {syncingTracker
+          ? 'Sedang mengirim data ke Google Sheets. Mohon tunggu...'
+          : 'Sinkronisasi otomatis tetap berjalan setiap 5 menit.'}
+      </p>
+    </div>
 
     <h3>Kelola Sesi</h3>
     <p className="hint">
@@ -568,7 +740,7 @@ async function addOwnerBooking() {
               <button
                 className="ghost"
                 disabled={savingSession}
-                onClick={() => updateOwnerSession(s, s.status === 'OPEN' ? 'OPEN' : 'OPEN', s.capacity + 2)}
+                onClick={() => updateOwnerSession(s, 'OPEN', s.capacity + 2)}
               >
                 TAMBAH 2 SLOT
               </button>
@@ -658,13 +830,40 @@ async function addOwnerBooking() {
         </section>
       </div>
     ) : null}
-    {checkout ? <div className="modal"><section className="panel checkout"><button className="ghost close" onClick={() => setCheckout(null)}>TUTUP</button><p className="eyebrow">CHECKOUT · HOLD 10 MENIT</p><h2>{checkout.booking_code}</h2><h1>{rupiah(checkout.amount)}</h1><div className="accounts"><div><small>TRANSFER BANK</small><b>{settings?.bank_name || 'Atur di Supabase settings'}</b><strong>{settings?.bank_account || '—'}</strong><small>a.n. {settings?.bank_holder || '—'}</small></div>
-<div>
-  <small>GOPAY</small>
-  <strong>{settings?.gopay_number || '—'}</strong>
-  <small>a.n. {settings?.gopay_holder || 'Verrel Sutedja'}</small>
+    {checkout ? <div className="modal"><section className="panel checkout"><button className="ghost close" onClick={() => setCheckout(null)}>NANTI</button><p className="eyebrow">CHECKOUT · HOLD 5 MENIT</p><h2>{checkout.booking_code}</h2><h1>{rupiah(checkout.amount)}</h1>
+  {(() => {
+    const remaining = Math.max(0, Math.ceil((new Date(checkout.hold_expires_at).getTime() - clockNow) / 1000));
+    const minutes = Math.floor(remaining / 60).toString().padStart(2, '0');
+    const seconds = (remaining % 60).toString().padStart(2, '0');
+    const ratio = Math.max(0, Math.min(100, remaining / 300 * 100));
+    const color = remaining <= 60 ? '#dc4545' : remaining <= 180 ? '#d69a32' : '#16a36a';
+    return <div style={{ margin: '14px 0', padding: 14, border: '1px solid #29434c', borderRadius: 12, textAlign: 'center' }}>
+      <small className="hint">SISA WAKTU PEMBAYARAN</small>
+      <div style={{ fontSize: 34, fontWeight: 800, fontVariantNumeric: 'tabular-nums', color }}>{minutes}:{seconds}</div>
+      <div style={{ height: 8, background: '#263940', borderRadius: 99, overflow: 'hidden', marginTop: 8 }}><div style={{ width: `${ratio}%`, height: '100%', background: color, transition: 'width 1s linear' }} /></div>
+      <small className="hint">{remaining > 0 ? 'Selesaikan pembayaran sebelum waktu habis.' : 'Waktu booking habis. Silakan booking ulang.'}</small>
+    </div>;
+  })()}<div className="qris-payment">
+  <p className="hint">Scan QRIS BADMINGTONG melalui aplikasi pembayaran atau mobile banking.</p>
+  
+<img
+  src="/qris-badmington.jpg"
+  alt="QRIS pembayaran BADMINGTONG"
+  style={{
+    display: 'block',
+    width: '100%',
+    maxWidth: 340,
+    maxHeight: 420,
+    objectFit: 'contain',
+    margin: '12px auto',
+    borderRadius: 12,
+    background: '#fff'
+  }}
+/>
+
+  <strong style={{ display: 'block', textAlign: 'center' }}>PEMBAYARAN QRIS</strong>
 </div>
-</div><label>Metode<select value={method} onChange={e => setMethod(e.target.value)}><option value="">Pilih metode</option><option>Transfer Bank</option><option>GoPay</option></select></label><label>Nama pengirim<input value={sender} onChange={e => setSender(e.target.value)} /></label><label>Bukti pembayaran<input type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setProof(e.target.files?.[0] || null)} /></label><button className="primary wide" disabled={busy} onClick={sendProof}>{busy ? 'MENGIRIM...' : 'SAYA SUDAH BAYAR — KIRIM BUKTI'}</button></section></div> : null}
+<input type="hidden" value="QRIS" readOnly /><label>Nama pengirim<input value={sender} onChange={e => setSender(e.target.value)} /></label><label>Bukti pembayaran<input type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setProof(e.target.files?.[0] || null)} /></label><button className="primary wide" disabled={busy || new Date(checkout.hold_expires_at).getTime() <= clockNow} onClick={sendProof}>{busy ? 'MENGIRIM...' : 'SAYA SUDAH BAYAR — KIRIM BUKTI'}</button></section></div> : null}
     {message ? <div className="toast" onClick={() => setMessage('')}>{message} ×</div> : null}
   </main>;
 }

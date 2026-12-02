@@ -22,8 +22,9 @@ create table if not exists public.bookings (
   amount integer not null,
   status text not null default 'HOLD' check (status in ('HOLD','MENUNGGU_VERIFIKASI','LUNAS','CANCELLED','EXPIRED')),
   hold_expires_at timestamptz not null,
-  payment_method text check (payment_method in ('Transfer Bank','GoPay')),
-  sender_name text,
+  payment_method text
+  CHECK (payment_method IS NULL OR payment_method = 'QRIS'),
+payment_sender text,
   proof_path text,
   created_at timestamptz not null default now(),
   paid_at timestamptz
